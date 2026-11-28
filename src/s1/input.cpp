@@ -16,6 +16,7 @@
 #endif
 #include "common/keyboard.hpp"
 #include "s1/frame_pipeline.hpp"
+#include "s1/player_control.hpp"
 #include "s1/task/padc.hpp"
 #include "s1/task/vfma.hpp"
 #include "s1/ui_runtime.hpp"
@@ -563,16 +564,24 @@ void HandleControllerInput(std::uint32_t controllerIndex) {
 void PostProcessControllerState(std::uint32_t controllerIndex) {
     ControllerState &controller = g_controllers[controllerIndex];
     if (!g_forceXInputProcessing) {
-        if (controller.normalizedLX < -0.5F)
-            controller.buttons |= 0x04U;
-        else if (controller.normalizedLX > 0.5F)
-            controller.buttons |= 0x08U;
-        if (controller.normalizedLY < -0.5F)
+        const bool modern = ModernControllerInputAvailable();
+        const bool peeking = modern && (controller.buttons & (ResolveCurrentInputForGame(-1) ? 0x1000U : 0x2000U)) != 0;
+        const bool swapTriggers = g_applicationSettings.savedInput.swapTriggers != 0 && g_keyboardActive != 1;
+        const auto runTrigger = swapTriggers ? controller.leftTrigger : controller.rightTrigger;
+        const auto lookTrigger = swapTriggers ? controller.rightTrigger : controller.leftTrigger;
+        if (!modern || (!peeking && runTrigger >= 120U && lookTrigger <= 10U)) {
+            if (controller.normalizedLX < -0.5F)
+                controller.buttons |= 0x04U;
+            else if (controller.normalizedLX > 0.5F)
+                controller.buttons |= 0x08U;
+            controller.normalizedLX = 0.0F;
+        }
+        if (!modern && controller.normalizedLY < -0.5F)
             controller.buttons |= 0x02U;
-        else if (controller.normalizedLY > 0.5F)
+        else if (!peeking && controller.normalizedLY > 0.5F)
             controller.buttons |= 0x01U;
-        controller.normalizedLX = 0.0F;
-        controller.normalizedLY = 0.0F;
+        if (!modern)
+            controller.normalizedLY = 0.0F;
         return;
     }
 
@@ -1055,4 +1064,3 @@ void SetKeyReleasedState(std::uint32_t keyCode) {
 #endif
 
 } // namespace shenmue::s1
-

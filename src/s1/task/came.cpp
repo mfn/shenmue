@@ -423,6 +423,10 @@ bool HasActiveQueueNineTask() {
     return task->task_data_ptr != nullptr;
 }
 
+float modernLookPitch{};
+float modernZoom{};
+Vector2 modernPeekAngles{};
+
 std::uint8_t GetLookingAroundFactor() {
     const MapControlData *const control = CurrentMapControl();
     const auto *const pad = control ? static_cast<const PadCaptureEntry *>(control->padCaptureEntry) : nullptr;
@@ -434,6 +438,7 @@ std::uint8_t GetLookingAroundFactor() {
 }
 
 void UpdateLookAroundAnalogInput() {
+    modernPeekAngles = {};
     const MapControlData *const control = CurrentMapControl();
     const PadCaptureEntry *pad = nullptr;
     if (!HasActiveQueueNineTask()) {
@@ -450,8 +455,10 @@ void UpdateLookAroundAnalogInput() {
             return;
         pad = static_cast<const PadCaptureEntry *>(stage->enemySlots[index].fighter->game->padCaptureEntry);
     }
-    if (!pad)
+    if (!pad) {
+        modernLookPitch = modernZoom = 0.0F;
         return;
+    }
 
     std::int8_t angleX = 0;
     std::int8_t angleY = 0;
@@ -463,13 +470,33 @@ void UpdateLookAroundAnalogInput() {
         angleY = static_cast<std::int8_t>(static_cast<std::uint8_t>(pad->leftStick >> 8U) + 0x80U);
     }
 
-    std::int32_t yaw = 291 * angleX;
-    if (static_cast<std::uint32_t>(yaw + 0x8000) > 0xffffU)
-        yaw = yaw < -32768 ? -32768 : 32767;
+    const std::int32_t triggerPressure = GetLookingAroundFactor();
+    const bool modern = CAME_UsesModernFollowCamera();
+    if (modern) {
+        const auto rightY = 0x80 - static_cast<std::int32_t>(pad->rightStick >> 8U);
+        if ((pad->held & 0x0200U) != 0) {
+            const auto rightX = static_cast<std::int32_t>(pad->rightStick & 0xffU) - 0x80;
+            const auto leftX = static_cast<std::int32_t>(pad->leftStick & 0xffU) - 0x80;
+            const auto leftY = 0x80 - static_cast<std::int32_t>((pad->leftStick >> 8U) & 0xffU);
+            const auto lookX = std::abs(leftX) > std::abs(rightX) ? leftX : rightX;
+            const auto lookY = std::abs(leftY) > std::abs(rightY) ? (g_applicationSettings.savedInput.invertY ? -leftY : leftY) : rightY;
+            modernPeekAngles = {-static_cast<float>(lookX) * (10922.0F / 127.0F), static_cast<float>(lookY) * (4096.0F / 127.0F)};
+        } else {
+            const float pitchStep = std::clamp(ScaleByFrameTime30fps(6.0F), 0.0F, 6.0F);
+            modernLookPitch = std::clamp(modernLookPitch + pitchStep * static_cast<float>(rightY), -6144.0F, 6144.0F);
+        }
+        const float targetZoom = static_cast<float>(triggerPressure) / 245.0F;
+        const float zoomStep = std::clamp(ScaleByFrameTime30fps(0.24F), 0.0F, 0.24F);
+        modernZoom = std::lerp(modernZoom, targetZoom, zoomStep);
+        if (std::fabs(modernZoom - targetZoom) < 0.002F)
+            modernZoom = targetZoom;
+    } else {
+        modernLookPitch = modernZoom = 0.0F;
+    }
+
+    const std::int32_t yaw = modern ? 0 : std::clamp(291 * angleX, -32768, 32767);
+    const std::int32_t pitch = modern ? 0 : std::clamp(291 * angleY, -32768, 32767);
     g_look_around_angle_x = yaw;
-    std::int32_t pitch = 291 * angleY;
-    if (static_cast<std::uint32_t>(pitch + 0x8000) > 0xffffU)
-        pitch = pitch < -32768 ? -32768 : 32767;
     g_look_around_angle_y = pitch;
 
     const std::int32_t yawDelta = yaw - g_playerCameraAngles_0;
@@ -477,22 +504,13 @@ void UpdateLookAroundAnalogInput() {
     std::int32_t yawStep = (yawDelta >= 0 ? yawDelta + 15 : yawDelta - 15) / 16;
     if (static_cast<std::uint32_t>(yawStep + 2560) > 0x1400U)
         yawStep = yawStep < -2560 ? -2560 : 2560;
-#if SHENMUE_MODS_ENABLED && SHENMUE_ENHANCEMENT_MISC_MODS_MODERN_CONTROLS
-    mods::UpdateMovementCameraYaw(playerFacingAngle, g_pControlPadController ? g_pControlPadController->rightAngleX : 0,
-        g_bEnableFrameTimeSmoothing ? fFrameTimeMs : 1.0f / 30.0f, g_areaId);
-    if (mods::Enabled(mods::Id::ModernControls))
-        g_playerCameraAngles_0 = 0;
-    else
-#endif
-        g_playerCameraAngles_0 += yawStep;
+    g_playerCameraAngles_0 += yawStep;
     std::int32_t pitchStep = (pitchDelta >= 0 ? pitchDelta + 15 : pitchDelta - 15) / 16;
     if (static_cast<std::uint32_t>(pitchStep + 2560) > 0x1400U)
         pitchStep = pitchStep < -2560 ? -2560 : 2560;
     g_playerCameraAngles_1 += pitchStep;
 
-    std::int32_t pressure = GetLookingAroundFactor();
-    if (!useAnalogInput)
-        pressure = 0;
+    const std::int32_t pressure = useAnalogInput ? triggerPressure : 0;
     const std::int32_t delta = pressure - rawAnalogInputValue;
     std::int32_t step = delta / 16;
     if (std::abs(delta) < 16 && delta != 0)
@@ -1752,9 +1770,6 @@ std::int32_t ctrlUpdateCameraLookAtVectors() {
     const std::int32_t pitchLift = static_cast<std::int32_t>(static_cast<double>(speedWeight) * 15.0 * 8192.0 / 45.0);
     const std::int32_t pitchBias = -static_cast<std::int32_t>(static_cast<std::uint16_t>(pitchLift));
     std::int32_t yawBase = playerFacingAngle;
-#if SHENMUE_MODS_ENABLED && SHENMUE_ENHANCEMENT_MISC_MODS_MODERN_CONTROLS
-    yawBase = mods::MovementCameraYaw(yawBase, g_areaId);
-#endif
     if (active) {
         const std::int32_t accumulated = g_turnYawOffsetFromAccum;
         yawBase = g_previousPlayerNodeYaw;
@@ -2120,7 +2135,18 @@ void camHandleDamping() {
 
 } // namespace
 
+bool CAME_UsesModernFollowCamera() {
+    return ModernControllerInputAvailable() && g_keyboardActive != 1 && !g_DisableCamStateUpdate && !bLockCamera && !g_CameraZoomState &&
+        !isScriptedCameraActive && !isPerspectiveTransitionActive && !g_cameraOverrideFlipDirectionActive &&
+        (g_cameraStateFlags & (CF_DampingOverride | CF_CameraOverrideActive)) == 0;
+}
+
 bool ctrlGetNeedsCameraDamping() {
+    if (CAME_UsesModernFollowCamera()) {
+        g_turnYawOffsetActive = 0;
+        ctrlResetCharaLookAtPositionIfNeeded(0);
+        return false;
+    }
     const LookAroundTickResult result = srchTickLookAround();
     if (result == LOOKAROUND_ACTIVE) {
         ctrlResetCharaLookAtPositionIfNeeded(ctrlUpdateCameraLookAtVectors());
@@ -2607,11 +2633,7 @@ void charaComputeCameraPositionRelativeToPlayer(Character &chara, Vector3 &posit
         lookAt.x = root.x;
         lookAt.z = root.z;
     }
-#if SHENMUE_MODS_ENABLED && SHENMUE_ENHANCEMENT_MISC_MODS_MODERN_CONTROLS
-    const std::uint16_t facing = static_cast<std::uint16_t>(mods::MovementCameraYaw(playerFacingAngle, g_areaId));
-#else
     const std::uint16_t facing = static_cast<std::uint16_t>(playerFacingAngle);
-#endif
     position = RotateAroundYAndTransformWorldCoords(offset, lookAt, facing);
     if (!flipped) {
         if (g_CameraCollisionEnabled) {
@@ -2701,7 +2723,9 @@ void charaComputeCameraPositionRelativeToPlayer(Character &chara, Vector3 &posit
 
 void ComputeCameraYaw(Character &ryo, bool smooth) {
     std::int16_t current = 0;
-    if (g_CameraIsTransitioning && ShouldRun() && g_pControlPadController && g_pControlPadController->controlMode == 2) {
+    if (ModernControllerInputAvailable() && g_keyboardActive != 1) {
+        current = CharacterWorldYaw(ryo);
+    } else if (g_CameraIsTransitioning && ShouldRun() && g_pControlPadController && g_pControlPadController->controlMode == 2) {
         current = CurrentRyo() ? static_cast<std::int16_t>(g_smoothedAnimationYaw) : 0;
         if (!CurrentRyo())
             g_smoothedAnimationYaw = 0;
@@ -2826,6 +2850,38 @@ void UpdateCam1(const Vector3 &playerPosition) {
     g_bNegativeCamBlend = 0;
 }
 
+void ApplyModernFollowCamera(const Vector3 &playerPosition, Vector3 &eye, Vector3 &target) {
+    if (modernZoom > 0.0F) {
+        const auto yaw = static_cast<std::uint16_t>(playerFacingAngle);
+        const Vector3 closeEye = RotateAroundYAndTransformWorldCoords({0.0F, 1.62F, 0.10F}, playerPosition, yaw);
+        const Vector3 closeTarget = RotateAroundYAndTransformWorldCoords({0.0F, 1.62F, -3.0F}, playerPosition, yaw);
+        eye = {std::lerp(eye.x, closeEye.x, modernZoom), std::lerp(eye.y, closeEye.y, modernZoom), std::lerp(eye.z, closeEye.z, modernZoom)};
+        target = {std::lerp(target.x, closeTarget.x, modernZoom), std::lerp(target.y, closeTarget.y, modernZoom),
+            std::lerp(target.z, closeTarget.z, modernZoom)};
+    }
+    if (modernPeekAngles.x != 0.0F) {
+        const auto yaw = static_cast<std::uint16_t>(static_cast<std::int16_t>(modernPeekAngles.x));
+        eye = RotateAroundYAndTransformWorldCoords({eye.x - playerPosition.x, eye.y - playerPosition.y, eye.z - playerPosition.z}, playerPosition, yaw);
+        target = RotateAroundYAndTransformWorldCoords({target.x - playerPosition.x, target.y - playerPosition.y, target.z - playerPosition.z}, playerPosition, yaw);
+    }
+    const auto pitch = static_cast<std::int16_t>(std::clamp(modernLookPitch + modernPeekAngles.y, -6144.0F, 6144.0F));
+    const Vector3 direction{target.x - eye.x, target.y - eye.y, target.z - eye.z};
+    const float horizontal = std::hypot(direction.x, direction.z);
+    if (horizontal < 0.001F || pitch == 0)
+        return;
+    const float sine = sin_fixed16(pitch);
+    const float cosine = cos_fixed16(static_cast<std::uint16_t>(pitch));
+    const float horizontalChange = cosine - direction.y * sine / horizontal - 1.0F;
+    const Vector3 change{direction.x * horizontalChange, horizontal * sine + direction.y * (cosine - 1.0F), direction.z * horizontalChange};
+    // Orbit around Ryo in third person; aim from the eye when zoomed in.
+    eye.x -= change.x * (1.0F - modernZoom);
+    eye.y = std::max(playerPosition.y + 0.2F, eye.y - change.y * (1.0F - modernZoom));
+    eye.z -= change.z * (1.0F - modernZoom);
+    target.x += change.x * modernZoom;
+    target.y += change.y * modernZoom;
+    target.z += change.z * modernZoom;
+}
+
 void ryoApplyCameraSmoothingAndCollisionTrans() {
     Character *const ryo = CurrentRyo();
     if (!ryo)
@@ -2886,7 +2942,10 @@ void ryoApplyCameraSmoothingAndCollisionTrans() {
 
     if (g_CameraRetractionLimit != 0.0F)
         MaintainHorizontalDistance(desiredEye, playerPosition, g_CameraRetractionLimit);
-    const float analog = useAnalogInput ? static_cast<float>(rawAnalogInputValue) / 245.0F : 0.0F;
+    const bool modern = CAME_UsesModernFollowCamera();
+    if (modern)
+        ApplyModernFollowCamera(playerPosition, desiredEye, desiredTarget);
+    const float analog = modern ? modernZoom : useAnalogInput ? static_cast<float>(rawAnalogInputValue) / 245.0F : 0.0F;
     if (analog < 0.5F)
         MaintainHorizontalDistance(desiredEye, playerPosition, 0.38F);
     ResolveCameraEyeCollision(desiredEye, g_CameraEyePos);
@@ -4191,8 +4250,12 @@ void CAME_Callback(HLib::TaskData *) {
     }
     modCameraApplied = false;
 #endif
-    if (!g_LookAroundViewMode && g_updateRenderFrameMode)
+    if (g_LookAroundViewMode) {
+        modernLookPitch = modernZoom = 0.0F;
+        modernPeekAngles = {};
+    } else if (g_updateRenderFrameMode) {
         UpdateLookAroundAnalogInput();
+    }
 
     g_tmpCamEyePos = g_CameraEyePos;
     g_tmpCamTargetPos = g_CameraTargetPos;
@@ -4346,6 +4409,8 @@ void CAME_Callback(HLib::TaskData *) {
 }
 
 HLib::Task *CAME_Init() {
+    modernLookPitch = modernZoom = 0.0F;
+    modernPeekAngles = {};
 #if SHENMUE_MODS_ENABLED && SHENMUE_ENHANCEMENT_MISC_MODS_CAMERA
     modCameraApplied = false;
     mods::ResetCamera();

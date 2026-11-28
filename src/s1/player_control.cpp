@@ -25,6 +25,7 @@
 #include "s1/task/sond.hpp"
 #include "s1/task/tmex.hpp"
 #include "s1/frame_pipeline.hpp"
+#include "s1/timing.hpp"
 #include "s1/ui_runtime.hpp"
 #include "s1/task/wzog.hpp"
 
@@ -49,6 +50,7 @@ PlayerMovementState g_playerMovementState = PlayerMovementState::Idle;
 float g_ryoRawMovementInputSpeed = 0.0F;
 Vector3 g_ryoFootPositions{};
 std::int32_t g_ryoFootPlantingApplied = 0;
+float g_modernStrafePoseAmount = 0.0F;
 float g_playerNavigationClearanceRadius = 0.40000001F;
 std::uint8_t g_playerLookRunSwapMode = 0;
 std::uint8_t g_cpctOperandEnabled = 1;
@@ -104,6 +106,24 @@ bool ShouldRun() {
     if (!control->ryo || !g_pControlPadController || g_tmex_val > 1U)
         return false;
     return g_pControlPadController->blockedCanControl == 1;
+}
+
+bool ModernControllerInputAvailable() {
+#if SHENMUE_MODS_ENABLED && SHENMUE_ENHANCEMENT_MISC_MODS_MODERN_CONTROLS
+    const PlayerControlWork *const control = g_pControlPadController;
+    if (!mods::Enabled(mods::Id::ModernControls) || !control || !g_playerCharacter || control->blockedCanControl != 1 ||
+        control->controlMode != 2 || control->controlGate < 0 || control->modeState != 0 ||
+        control->loadHoldActive || control->tatehizaState || !g_isPlayerGameStateActive || g_notebookHelpOverrideActive ||
+        g_tmex_val > 1U || g_nAuthorState != 0 || g_VF_camera_active || g_LookAroundViewMode || GetCurrentInputType() != InputMode::Game)
+        return false;
+#if SHENMUE_ENHANCEMENT_MISC_MODS_CAMERA
+    return !mods::FreeCameraActive();
+#else
+    return true;
+#endif
+#else
+    return false;
+#endif
 }
 
 namespace {
@@ -1258,7 +1278,9 @@ NavAnchorPoint *navGatherAnchorsFromRegions(std::int32_t desiredYaw, std::int32_
     return g_navAnchorCandidates[0];
 }
 
-std::int32_t navUpdateYawSnapAndResolveFacing(std::int32_t baseYaw) {
+bool CEWP_SegmentBlocked(const Vector3 &start, const Vector3 &end);
+
+std::int32_t navUpdateYawSnapAndResolveFacing(std::int32_t baseYaw, float travelMagnitude, float probeDistance) {
     Vector2 last{g_playerNavigationPosition.x, g_playerNavigationPosition.y};
     g_navPreviousDeltaPosition = g_playerNavigationPosition;
     if (g_navSteeringClampIndex == 10) {
@@ -1281,6 +1303,19 @@ std::int32_t navUpdateYawSnapAndResolveFacing(std::int32_t baseYaw) {
     g_navHasNoLegalFacing = 0;
     g_navRegionFilterDisabled = inside ? 0 : 1;
     g_navAnchorCandidateCount = 0;
+    if (travelMagnitude > 0.0F) {
+        const float distance = std::clamp(g_navProbeSpeed - 0.01F, 0.0F, probeDistance) * travelMagnitude;
+        const NavAnchorPoint projected = navComputeProbePointFromYaw(g_playerNavigationPosition, baseYaw, distance);
+        if (distance <= 0.0F || !navIsPlayerProbeValid(projected, g_playerNavigationClearanceRadius) ||
+            CEWP_SegmentBlocked(g_playerNavigationPosition, {projected.x, projected.y, projected.z})) {
+            g_navHasNoLegalFacing = 1;
+            return -1;
+        }
+        g_navDeltaPosition = {projected.x, projected.y, projected.z};
+        g_navSuggestedYaw = baseYaw;
+        g_navSpeedClampMaximum = -1.0F;
+        return 0;
+    }
     const NavAnchorPoint *const anchor =
         navGatherAnchorsFromRegions(baseYaw, probe, {g_navLastEntityPosition.x, g_navLastEntityPosition.y, g_navLastZ}, g_navRadiusAdd);
     if (g_navAnchorCandidateCount <= 0) {
@@ -1311,15 +1346,16 @@ std::int32_t navUpdateYawSnapAndResolveFacing(std::int32_t baseYaw) {
     return 0;
 }
 
-std::int32_t navUpdateSteeringAndResolveFacing(std::int32_t currentPlayerYaw) {
+std::int32_t navUpdateSteeringAndResolveFacing(std::int32_t travelYaw, float travelMagnitude, float probeDistance) {
     Matrix4x4::SetActiveTransformToPrePass();
     g_navUseCachedYaw = 0;
-    std::int32_t snap = g_currentTurnMode == TurnMode::Mode14 ? 0 : Fold16(g_pControlPadController->secondaryYawOffset - currentPlayerYaw + 0x8000);
+    std::int32_t snap = g_currentTurnMode == TurnMode::Mode14 || travelMagnitude > 0.0F ?
+        0 : Fold16(g_pControlPadController->secondaryYawOffset - travelYaw + 0x8000);
     snap = std::min(std::max(snap, -10922), 10922);
     if (std::abs(snap) < 1820)
         snap = 0;
     g_navSnapYawAngle = snap;
-    const std::int32_t result = navUpdateYawSnapAndResolveFacing(currentPlayerYaw);
+    const std::int32_t result = navUpdateYawSnapAndResolveFacing(travelYaw, travelMagnitude, probeDistance);
     Matrix4x4::Pop();
     return result < 0 ? result : 0;
 }
@@ -1432,8 +1468,8 @@ void FindNearestControlPointForPos(const Vector3 &position) {
     Matrix4x4::Pop();
 }
 
-void ryoUpdateEntityPositionForNavigation(Character *ryo) {
-    if (g_navFilterDisabled) {
+void ryoUpdateEntityPositionForNavigation(Character *ryo, bool useEntityPosition) {
+    if (g_navFilterDisabled || useEntityPosition) {
         g_playerEntityPosition = ryo ? GetPositionForEntity(ryo->entity.node) : Vector3{};
         g_playerNavigationPosition = g_playerEntityPosition;
         return;
@@ -1535,9 +1571,9 @@ void ryoUpdateSpeedAndRemainingCount() {
     }
 }
 
-void ryoUpdateLocomotionSpeedScalar(Character *character) {
+void ryoUpdateLocomotionSpeedScalar(Character *character, std::int32_t travelYawOffset, bool stationaryLook) {
     g_navFilterDisabled = !g_navigationCollisionDataTable || g_skipNavRegionFiltering ? 1 : 0;
-    ryoUpdateEntityPositionForNavigation(character);
+    ryoUpdateEntityPositionForNavigation(character, travelYawOffset != 0 || stationaryLook);
     Vector3 local = g_playerNavigationPosition;
     if (g_playerRootNode->child)
         local = WorldToEntityLocalPoint(*g_playerRootNode->child, local);
@@ -1563,7 +1599,8 @@ void ryoUpdateLocomotionSpeedScalar(Character *character) {
         probeBase = Fold16(g_currentPlayerYaw + 0x8000);
         break;
     }
-    const float speed = ryoComputeSpeed01FromYawAndClearance(local, probeMode, probeYaw, probeBase);
+    const float speed = ryoComputeSpeed01FromYawAndClearance(
+        local, probeMode, probeYaw + travelYawOffset, Fold16(probeBase + travelYawOffset));
     g_ryoRawMovementInputSpeed = speed;
     if (g_navSpeedClampMaximum >= 0.0F && g_navSpeedClampMaximum <= speed)
         g_ryoRawMovementInputSpeed = g_navSpeedClampMaximum;
@@ -2263,6 +2300,14 @@ InputSlot *cpctRefreshInputFromPad(PlayerControlWork &control, PadCaptureEntry &
     } else if (static_cast<std::int32_t>(control.ticks) <= 0) {
         MaskPlayerInput(*input, 0xf9f9U);
     }
+    if ((input->held & kTmexCancelInput) != 0 && CAME_UsesModernFollowCamera()) {
+        if (input != &g_filteredPlayerInput)
+            g_filteredPlayerInput = *input;
+        input = &g_filteredPlayerInput;
+        MaskPlayerInput(*input, static_cast<std::uint16_t>(~kMovementInputMask));
+        input->triggers &= swapTriggers ? 0x00ffU : 0xff00U;
+        input->rightStick = 0x8080U; // The camera reads the unfiltered pad.
+    }
     control.inputYawDelta = (input->held & kInputUp) != 0 ? -127 : (input->held & kInputDown) != 0 ? 127 : 0;
     control.autoRotateYawDelta = (input->held & kInputLeft) != 0 ? -127 : (input->held & kInputRight) != 0 ? 127 : 0;
     const auto rightX = static_cast<std::int8_t>(static_cast<std::uint8_t>(input->rightStick) + 0x80U);
@@ -2401,14 +2446,19 @@ const MotionNodeRuntime *FindPreviousMotionNode(const MotionInformationWork &mot
     return rows;
 }
 
-bool ryoCanAcceptMovementInput() {
+bool IsPlayerMovementInputLocked() {
     if ((g_cameraStateFlags & 8U) != 0 || g_searchCandidateId >= 0)
-        return false;
+        return true;
     if (((g_currentSearchState - 2) & ~3) == 0 && g_currentSearchState != static_cast<std::int32_t>(SearchState::AutoCharacterLockOn))
-        return false;
+        return true;
     if (g_searchTemporaryFocusedCharacter != 0 || camCtrlGetState() > 0)
-        return false;
-    if ((CurrentMapPad()->flags & 2U) == 0)
+        return true;
+    const PadCaptureEntry *const pad = CurrentMapPad();
+    return !pad || (pad->flags & 2U) == 0;
+}
+
+bool ryoCanAcceptMovementInput() {
+    if (IsPlayerMovementInputLocked())
         return false;
     if (g_ryoFootPlantingApplied && static_cast<double>(std::fabs(g_ryoFootPositions.y - g_ryoFootPositions.x)) > 0.02)
         return false;
@@ -3451,14 +3501,18 @@ float cpctUpdateMoveAndTurnFactor(const MotionInformationWork &motion) {
     return std::max(0.0F, std::min(1.0F, time + interpolation));
 }
 
-void shenGetAndSetPositionFor(Character *character, MotionInformationWork &motion) {
-    if (!g_navigationTurnEnabled || g_navFilterDisabled)
+void shenGetAndSetPositionFor(Character *character, MotionInformationWork &motion, bool nonForwardTravel) {
+    if (!g_navigationTurnEnabled || (g_navFilterDisabled && !nonForwardTravel))
         return;
     const Vector3 position = character ? GetPositionForEntity(character->entity.node) : Vector3{};
     g_playerNavigationPosition.y = position.y;
     const std::int32_t current = motion.currentAnimId;
     if (g_pControlPadController->forcedYawSnap == 1 && charaGetAvoidanceRes(character) == 1)
         return;
+    if (nonForwardTravel) {
+        shenApplyTranslationToAll(character->entity.node, g_playerNavigationPosition);
+        return;
+    }
     if (((g_ryoCurrentAnimationState - kStateIdle) & ~4) == 0 && motion.blendFramesRemaining < motion.blendFrameCount && motion.blendFrameCount != 0) {
         const float fraction = static_cast<float>(motion.blendFramesRemaining) / static_cast<float>(motion.blendFrameCount);
         const Vector3 blended{(position.x - g_playerNavigationPosition.x) * fraction + g_playerNavigationPosition.x, position.y,
@@ -3507,7 +3561,7 @@ void PublishTurnYawOffset(MotionInformationWork &motion, std::int32_t yaw) {
     g_turnYawOffsetActive = 1;
 }
 
-void ryoUpdateMovementStateInternal(PlayerControlWork &ctx) {
+void ryoUpdateMovementStateInternal(PlayerControlWork &ctx, bool nonForwardTravel) {
     const PlayerMovementState currentInput = g_playerMovementState;
     const std::int32_t state = g_ryoCurrentAnimationState;
     bool commitTurn = false;
@@ -3552,7 +3606,13 @@ void ryoUpdateMovementStateInternal(PlayerControlWork &ctx) {
     }
 
     g_snapFailCounter = 0;
-    const bool facing = cpctUpdateFacingFromNavAndYawDelta(ctx, 0);
+    // Check clearance in the travel direction without turning toward it.
+    const bool facing = nonForwardTravel ? g_navProbeSpeed > 0.01F : cpctUpdateFacingFromNavAndYawDelta(ctx, 0);
+    if (nonForwardTravel) {
+        ctx.facingProbeClear = facing ? 1 : 0;
+        ctx.facingYawDelta = 0;
+        ctx.enableNavYawRecompute = 0;
+    }
     const std::int32_t inputYawDelta = ctx.inputYawDelta;
     Character *const player = g_playerCharacter;
     const PlayerMovementState lastNonHold = g_lastNonHoldMovementState;
@@ -3617,7 +3677,7 @@ void ryoUpdateMovementStateInternal(PlayerControlWork &ctx) {
                 break;
             default:
                 if (static_cast<std::uint32_t>(g_navigationAnimationState - 1) <= 3U ||
-                    (((state - kStateWalk) & ~4) == 0 && (player && GetPlayerCollisionWork(player)) &&
+                    (!nonForwardTravel && ((state - kStateWalk) & ~4) == 0 && (player && GetPlayerCollisionWork(player)) &&
                         0.001 > static_cast<double>(control.resolvedMovementSpeed)))
                     store(PlayerMovementState::Idle);
                 else
@@ -3746,7 +3806,47 @@ void StartTurnFromTargetYaw() {
         g_turningPhase = TurnPhase::None;
 }
 
-void ryoUpdateLocomotion(Character *chara, InputSlot &input) {
+struct ModernLocomotion {
+    bool controlsFacing = false;
+    std::int32_t facingYaw = 0;
+    std::int32_t travelYawOffset = 0;
+    float travelMagnitude = 0.0F;
+    bool stationaryLook = false;
+};
+
+ModernLocomotion ReadModernLocomotion(const Character *chara, const InputSlot &input, const PlayerControlWork &control) {
+    if (!ModernControllerInputAvailable() || g_keyboardActive == 1)
+        return {};
+    const auto facingYaw = Fold16(NodeChainYaw(&chara->entity.node) + 0x8000);
+    if ((input.held & kTmexCancelInput) != 0 && CAME_UsesModernFollowCamera())
+        return {.controlsFacing = true, .facingYaw = facingYaw, .stationaryLook = true};
+    const bool zooming = GetLookingAroundFactor() != 0;
+    if ((zooming && !CAME_UsesModernFollowCamera()) || (!zooming && (input.held & (kInputLeft | kInputRight | kInputDown)) != 0))
+        return {};
+    const auto turn = static_cast<std::int32_t>(input.rightStick & 0xffU) - 0x80;
+    const float turnScale = std::clamp(ScaleByFrameTime30fps(1024.0F), 0.0F, 1024.0F);
+    const auto yawStep = static_cast<std::int32_t>(std::lround(static_cast<float>(turn) * turnScale / 127.0F));
+    const auto facing = Fold16(facingYaw - yawStep);
+    if (zooming)
+        return {true, facing};
+    const auto side = static_cast<std::int32_t>(input.leftStick & 0xffU) - 0x80;
+    const auto forwardSample = 0x80 - static_cast<std::int32_t>((input.leftStick >> 8U) & 0xffU);
+    const float strafe = std::clamp(static_cast<float>(side) / 127.0F, -1.0F, 1.0F);
+    const bool forwardHeld = (input.held & kInputUp) != 0;
+    const float stickForward = std::clamp(static_cast<float>(forwardSample) / 127.0F, -1.0F, 1.0F);
+    const float forward = forwardHeld && stickForward <= 0.0F ? 1.0F : stickForward;
+    const bool nonForwardTravel = strafe != 0.0F || forward < 0.0F;
+    if (turn == 0 && !nonForwardTravel)
+        return {};
+    if (!nonForwardTravel) {
+        const bool canProject = g_navigationCollisionDataTable && !g_skipNavRegionFiltering;
+        const bool forwardRequested = forwardHeld || control.numActiveFrames >= 120U;
+        return {true, facing, 0, canProject && forwardRequested ? 1.0F : 0.0F};
+    }
+    return {true, facing, Atan2Angle(-strafe, forward), std::min(1.0F, std::hypot(strafe, forward))};
+}
+
+void ryoUpdateLocomotion(Character *chara, InputSlot &input, const ModernLocomotion &modern) {
     MotionInformationWork &motion = *g_playerMotion;
     const PlayerMovementState mode = g_playerMovementState;
     const std::int32_t startAnimation = motion.currentAnimId;
@@ -3798,17 +3898,31 @@ void ryoUpdateLocomotion(Character *chara, InputSlot &input) {
     motion.interpolationAmount = cpctUpdateMoveAndTurnFactor(motion);
     navUpdateRegionsFromControlPoints();
     PlayerMovementInputStateController(input);
-    navUpdateSteeringAndResolveFacing(g_currentPlayerYaw);
+    const bool nonForwardTravel = modern.travelYawOffset != 0;
+    const auto travelYaw = Fold16((modern.controlsFacing ? modern.facingYaw : g_currentPlayerYaw) + modern.travelYawOffset);
+    if (!nonForwardTravel)
+        navUpdateSteeringAndResolveFacing(travelYaw, modern.travelMagnitude, 0.3F);
     const float speed = g_navigationTurnEnabled ? ryoUpdateCachedStates() : 0.0F;
     g_locomotionSpeed = speed;
 
     PlayerControlWork &control = *g_pControlPadController;
     const TurnPhase phase = g_turningPhase;
-    if (phase == TurnPhase::None || phase == TurnPhase::TurnFinishing ||
-        (phase == TurnPhase::TurnAnimActive && static_cast<std::uint32_t>(g_ryoCurrentAnimationState - kStateFightFallback) > 1U)) {
+    if (nonForwardTravel) {
+        // Keep moving while the walk animation blends in and has no root-motion delta yet.
+        const float startSpeed = g_updateRenderFrameMode != 0 ? std::clamp(ScaleByFrameTime30fps(0.045F), 0.0F, 0.045F) : 0.0F;
+        const float lateral = sin_fixed16(static_cast<std::int16_t>(modern.travelYawOffset));
+        const float step = g_navigationTurnEnabled ? std::max(speed, startSpeed) * (1.0F - 0.25F * std::fabs(lateral)) : 0.0F;
+        if (navUpdateSteeringAndResolveFacing(travelYaw, modern.travelMagnitude, step) == 0) {
+            g_playerNavigationPosition = g_navDeltaPosition;
+            FindNearestControlPointForPos(g_playerNavigationPosition);
+        }
+        if (getNextAnimState_Internal(motion.currentAnimId) == kStateWalk)
+            g_modernStrafePoseAmount = lateral;
+    } else if (!modern.stationaryLook && (phase == TurnPhase::None || phase == TurnPhase::TurnFinishing ||
+        (phase == TurnPhase::TurnAnimActive && static_cast<std::uint32_t>(g_ryoCurrentAnimationState - kStateFightFallback) > 1U))) {
         if (g_navHasNoLegalFacing != 0 && g_navHasNoLegalFacing != 1) {
             g_navSteeringClampIndex = 10;
-        } else if (g_navHasNoLegalFacing == 1 && g_navRegionFilterDisabled == 1) {
+        } else if (g_navHasNoLegalFacing == 1 && g_navRegionFilterDisabled == 1 && modern.travelMagnitude == 0.0F) {
             Vector3 projected = chara ? GetPositionForEntity(chara->entity.node) : Vector3{};
             std::int32_t yaw = g_currentPlayerYaw;
             const std::int32_t state = g_ryoCurrentAnimationState;
@@ -3841,12 +3955,14 @@ void ryoUpdateLocomotion(Character *chara, InputSlot &input) {
             else
                 yaw = g_navTemporaryYaw;
             FindNearestControlPointForPos(projected);
-            g_currentPlayerYaw = yaw;
+            g_currentPlayerYaw = modern.controlsFacing ? modern.facingYaw : yaw;
             g_playerNavigationPosition = projected;
         }
     }
 
-    const std::int32_t yawDelta = g_currentPlayerYaw - g_previousPlayerYaw;
+    if (modern.controlsFacing)
+        g_currentPlayerYaw = modern.facingYaw;
+    const std::int32_t yawDelta = modern.controlsFacing ? Fold16(g_currentPlayerYaw - g_previousPlayerYaw) : g_currentPlayerYaw - g_previousPlayerYaw;
     g_previousPlayerYaw = g_currentPlayerYaw;
     std::int32_t velocity = yawDelta * 40;
     if (velocity < -32768)
@@ -3860,7 +3976,7 @@ void ryoUpdateLocomotion(Character *chara, InputSlot &input) {
     g_playerYawAngularSmoothed =
         static_cast<std::int32_t>(static_cast<double>(static_cast<float>(g_playerYawAngularTarget - g_playerYawAngularSmoothed)) * 0.05 +
             static_cast<double>(g_playerYawAngularSmoothed));
-    shenGetAndSetPositionFor(chara, motion);
+    shenGetAndSetPositionFor(chara, motion, nonForwardTravel);
 
     if (g_navigationTurnEnabled) {
         const TurnMode turnMode = g_currentTurnMode;
@@ -3954,7 +4070,10 @@ void ryoUpdateLocomotion(Character *chara, InputSlot &input) {
         }
     }
 
-    if (static_cast<std::uint32_t>(g_turningPhase) <= 1U) {
+    if (modern.controlsFacing) {
+        g_currentPlayerYaw = modern.facingYaw;
+        SetLocalYawFromWorld(chara, g_currentPlayerYaw + 0x8000);
+    } else if (static_cast<std::uint32_t>(g_turningPhase) <= 1U) {
         if (chara)
             SetLocalYawFromWorld(chara, g_currentPlayerYaw + 0x8000);
         switch (g_ryoCurrentAnimationState) {
@@ -3974,7 +4093,7 @@ void ryoUpdateLocomotion(Character *chara, InputSlot &input) {
     }
     ryoUpdateAnimPlayRateFromState();
     const auto state = static_cast<std::uint32_t>(g_ryoCurrentAnimationState);
-    if (g_navHasNoLegalFacing == 1 && state <= 7U && (0x89U & (1U << state)) != 0) {
+    if (modern.travelMagnitude == 0.0F && g_navHasNoLegalFacing == 1 && state <= 7U && (0x89U & (1U << state)) != 0) {
         if (g_movementBlockedFrames == 0) {
             g_navigationAnimationState = 3;
             g_blockedDirectionMask = static_cast<std::uint16_t>(input.held & 0xf000U);
@@ -3985,7 +4104,7 @@ void ryoUpdateLocomotion(Character *chara, InputSlot &input) {
     } else {
         g_movementBlockedFrames = 0;
     }
-    g_navFilterProjectPositionOnce = motion.trackedNodeIndex != 10 ? 1 : 0;
+    g_navFilterProjectPositionOnce = !nonForwardTravel && !modern.stationaryLook && motion.trackedNodeIndex != 10 ? 1 : 0;
 }
 
 void ryoUpdatePlayerControllerFrame(Character *chara, PlayerControlWork &state, InputSlot *input) {
@@ -3995,10 +4114,34 @@ void ryoUpdatePlayerControllerFrame(Character *chara, PlayerControlWork &state, 
         chara->entity.node.rotation.x = 0;
         chara->entity.node.rotation.z = 0;
     }
+    const ModernLocomotion modern = chara && input && state.inputMode == 0 && state.ticksHeld == 0 && !state.busy &&
+            !state.forcedYawSnap && !state.applyDeferredTranslation && !IsPlayerMovementInputLocked() ?
+        ReadModernLocomotion(chara, *input, state) : ModernLocomotion{};
+    const bool nonForwardTravel = modern.travelYawOffset != 0;
+    InputSlot locomotionInput;
+    if (modern.controlsFacing) {
+        g_currentPlayerYaw = modern.facingYaw;
+        SetLocalYawFromWorld(chara, g_currentPlayerYaw + 0x8000);
+    }
+    if (modern.travelMagnitude > 0.0F && g_navigationAnimationState == 3)
+        g_navigationAnimationState = 0;
+    if (nonForwardTravel) {
+        // Request a walk or run without asking the tank controller to turn.
+        locomotionInput = *input;
+        locomotionInput.held |= kInputUp;
+        input = &locomotionInput;
+        state.inputYawDelta = -127;
+        state.inputYawDelta8 = -127;
+    }
     MotionInformationWork &motion = *g_playerMotion;
     motion.motionFlags |= kMotionFrameBlendReady;
     motion.motionFlags &= ~(kMotionUnknown8 | kMotionUnknown20);
-    MOTM_GetWork(chara)->flags |= 1U;
+    MotionManagerWork &manager = *MOTM_GetWork(chara);
+    // Navigation owns lateral travel, and B keeps Ryo planted.
+    if (nonForwardTravel || modern.stationaryLook)
+        manager.flags &= ~1U;
+    else
+        manager.flags |= 1U;
     ryoUpdateControllerInputPhase0(chara, state);
     if (filmGetTaskFlag() && NoActiveCharacterWithinOneMetre(chara) && g_sleepPromptPending == 0 && g_cpctLastOperand != 0 && g_cpctOperandEnabled != 0) {
         EnqueueSCNT(g_cpctLastOperand, static_cast<std::int16_t>(-1));
@@ -4008,11 +4151,11 @@ void ryoUpdatePlayerControllerFrame(Character *chara, PlayerControlWork &state, 
     ryoGetYaw_0(chara, state);
     ryoUpdateControllerInputPhase1(chara, state);
     ryoUpdateControllerInputPhase2(chara, state);
-    ryoUpdateLocomotionSpeedScalar(chara);
+    ryoUpdateLocomotionSpeedScalar(chara, modern.travelYawOffset, modern.stationaryLook);
     const Character *const ryo = CurrentRyo();
     float distance = 0.80000001F;
     if ((ryo && (ryo->motionFlags & 4U) != 0) || g_ryoCurrentAnimationState != kStateStand || state.autoRotateYawDelta == 0) {
-        ryoUpdateMovementStateInternal(state);
+        ryoUpdateMovementStateInternal(state, nonForwardTravel);
         if (g_ryoCurrentAnimationState == kStateRun)
             distance = 1.2F;
     } else {
@@ -4031,7 +4174,7 @@ void ryoUpdatePlayerControllerFrame(Character *chara, PlayerControlWork &state, 
     }
     ryoUpdateControllerInputPhase3(chara, state);
     UpdatePlayerInteractionTarget(chara, state);
-    ryoUpdateLocomotion(chara, *input);
+    ryoUpdateLocomotion(chara, *input, modern);
     if (static_cast<std::int8_t>(state.idleTurnTimer) < 99)
         ++state.idleTurnTimer;
     if (static_cast<std::uint8_t>(state.idleTurnMode - 1) <= 1U && static_cast<std::int8_t>(state.idleTurnTimer) >= 10)
@@ -4578,6 +4721,7 @@ void CPCT_Callback(Character *character, void *payload) {
     auto *const control = static_cast<PlayerControlWork *>(payload);
     if (!character || !control || character != CurrentRyo())
         return;
+    g_modernStrafePoseAmount = 0.0F;
     cpctBindMotionWithNavParams(character);
     CEWP_ResetPointTestCache(character);
     PadCaptureEntry *const pad = CurrentMapPad();
