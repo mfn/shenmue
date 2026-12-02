@@ -429,6 +429,7 @@ void CAME_HandleRootAuthorTransition(bool vehicleInputActive);
 void shenResetCombatCameraForTransition();
 void CAME_ClearSequenceActive();
 bool ctrlGetNeedsCameraDamping();
+bool CAME_UsesModernFollowCamera();
 std::int32_t ReturnCurrentFixed16Angle();
 bool CAME_GetView(Vector3 *eye, Vector3 *target, float *verticalFovRadians);
 float CAME_SetLodDistance0(float value);

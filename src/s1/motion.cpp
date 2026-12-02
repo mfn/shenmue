@@ -690,6 +690,25 @@ void MOTN_EvaluateRawBlendNode(
 
 float g_maxHandRotationBlend = 0.5f;
 
+static void RedirectWalkFootTargets(MotionNodeRuntime &left, MotionNodeRuntime &right, std::uint16_t yaw, float lateral) {
+    const float sine = sin_fixed16(static_cast<std::int16_t>(yaw));
+    const float cosine = cos_fixed16(yaw);
+    const float dx = right.effectorPosition.x - left.effectorPosition.x;
+    const float dz = right.effectorPosition.z - left.effectorPosition.z;
+    const float halfStride = (dx * sine + dz * cosine) * 0.5F;
+    const float halfWidth = (dx * cosine - dz * sine) * 0.5F;
+    // Keep the walk cycle's lift and timing, shifting its stride sideways without crossing the feet.
+    const float widthSign = std::copysign(1.0F, halfWidth);
+    const float sideways = widthSign * std::clamp(halfStride * lateral * widthSign, -0.65F * std::fabs(halfWidth), 0.16F);
+    const float forward = -halfStride * std::fabs(lateral);
+    const float offsetX = sideways * cosine + forward * sine;
+    const float offsetZ = forward * cosine - sideways * sine;
+    left.effectorPosition.x -= offsetX;
+    left.effectorPosition.z -= offsetZ;
+    right.effectorPosition.x += offsetX;
+    right.effectorPosition.z += offsetZ;
+}
+
 void MOTN_FootPlantingCallback(MotionInformationWork *motion, void *) {
     const auto *const control = g_mapControlTask ? reinterpret_cast<const MapControlData *>(g_mapControlTask->task_data_ptr) : nullptr;
     auto *const ryo = control ? static_cast<Character *>(control->ryo) : nullptr;
@@ -718,6 +737,9 @@ void MOTN_FootPlantingCallback(MotionInformationWork *motion, void *) {
         return;
     MotionNodeRuntime *blendLeft = nullptr;
     MotionNodeRuntime *blendRight = nullptr;
+    const float lateral = motion == g_playerMotion ? g_modernStrafePoseAmount : 0.0F;
+    if (lateral != 0.0F)
+        RedirectWalkFootTargets(*activeLeft, *activeRight, static_cast<std::uint16_t>(motion->entityEuler.y + 0x8000), lateral);
     Vector3 leftTarget{activeLeft->effectorPosition.x, activeLeft->effectorPosition.y, activeLeft->effectorPosition.z};
     Vector3 rightTarget{activeRight->effectorPosition.x, activeRight->effectorPosition.y, activeRight->effectorPosition.z};
     if (!activeOnly) {

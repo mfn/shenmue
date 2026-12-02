@@ -189,6 +189,7 @@ static_assert(offsetof(PlayerControlWork, inputMode) == 0x264);
 extern PlayerControlWork *g_pControlPadController;
 extern Character *g_playerCharacter;
 extern MotionInformationWork *g_playerMotion;
+extern float g_modernStrafePoseAmount;
 extern std::int32_t g_smoothedAnimationYaw;
 extern std::int32_t g_scenarioControllerConnected;
 extern std::int32_t g_suppressDefaultHudPromptIcons;
@@ -218,6 +219,7 @@ enum class LocomotionInit : std::int32_t { Disabled, Pending, Active };
 extern LocomotionInit g_locomotionInitState;
 
 bool ShouldRun();
+bool ModernControllerInputAvailable();
 bool PlayerEffectLightUsesAccumulatedYaw();
 bool cpctIsTatehizaStateActive();
 bool filmGetTaskFlag();
